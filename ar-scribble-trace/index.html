@@ -4,12 +4,13 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
     <title>AR Scribble Trace</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='6' fill='%2309090b'/%3E%3Cpath d='M7 21c4-9 8-2 12-11 2 7 4 5 6 9' fill='none' stroke='%233b82f6' stroke-width='2.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E">
     <!-- Tailwind CSS for UI -->
     <script src="https://cdn.tailwindcss.com"></script>
     <!-- Inter Font -->
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
     <!-- OpenCV.js for real-time feature tracking (ORB + Homography) -->
-    <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
+    <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvScriptLoad()" onerror="onOpenCvError()"></script>
     <style>
         body {
             font-family: 'Inter', sans-serif;
@@ -214,6 +215,59 @@
         let trackingConfidence = 0;
 
         // --- Initialization ---
+        function openCvApisReady(mod) {
+            return !!mod
+                && typeof mod.Mat === 'function'
+                && typeof mod.ORB === 'function'
+                && typeof mod.BFMatcher === 'function'
+                && typeof mod.findHomography === 'function';
+        }
+
+        // opencv.js onload only means the script parsed. The 4.8.0 build exposes
+        // cv as an Emscripten Module whose WASM runtime binds ORB/BFMatcher later.
+        // Resolve with a plain value: the Module is thenable, so resolving with cv
+        // would re-enter Module.then forever.
+        function waitForOpenCvRuntime() {
+            return new Promise((resolve, reject) => {
+                const timeoutMs = 30000;
+                const started = Date.now();
+
+                const tick = () => {
+                    if (typeof cv !== 'undefined' && typeof Promise !== 'undefined' && cv instanceof Promise) {
+                        cv.then((mod) => {
+                            window.cv = mod;
+                            if (openCvApisReady(window.cv)) resolve(true);
+                            else reject(new Error('OpenCV runtime missing tracking APIs'));
+                        }).catch(reject);
+                        return;
+                    }
+
+                    if (typeof cv !== 'undefined' && openCvApisReady(cv)) {
+                        resolve(true);
+                        return;
+                    }
+
+                    if (Date.now() - started > timeoutMs) {
+                        reject(new Error('Timed out waiting for OpenCV runtime'));
+                        return;
+                    }
+
+                    setTimeout(tick, 30);
+                };
+
+                tick();
+            });
+        }
+
+        function onOpenCvScriptLoad() {
+            waitForOpenCvRuntime()
+                .then(() => onOpenCvReady())
+                .catch((err) => {
+                    console.error(err);
+                    onOpenCvError();
+                });
+        }
+
         function onOpenCvReady() {
             cvReady = true;
             const loader = document.getElementById('loading-overlay');
