@@ -241,15 +241,14 @@
 
         async function initCamera() {
             try {
-                const constraints = {
+                const stream = await navigator.mediaDevices.getUserMedia({
                     video: {
                         facingMode: { ideal: 'environment' },
                         width: { ideal: 1280 },
                         height: { ideal: 720 }
                     },
                     audio: false
-                };
-                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                });
                 video.srcObject = stream;
                 video.onloadedmetadata = () => {
                     video.play();
@@ -258,8 +257,8 @@
                 };
             } catch (err) {
                 console.error('Camera error:', err);
-                setStatus('Camera Denied', 'bg-red-500');
-                showToast('Please allow camera access to use AR Trace.');
+                showToast('Camera error: ' + (err.message || 'Permission denied'));
+                setStatus('No Camera', 'bg-red-500');
             }
         }
 
@@ -351,33 +350,40 @@
             sCtx.drawImage(img, 0, 0, w, h);
 
             try {
-                let src = cv.imread(sketchCanvas);
-                let gray = new cv.Mat();
-                let edges = new cv.Mat();
-                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
-                cv.GaussianBlur(gray, gray, new cv.Size(3, 3), 0);
-                cv.Canny(gray, edges, 50, 150);
-
-                // Invert so edges are dark/blueish lines on transparent background
-                let dst = new cv.Mat(edges.rows, edges.cols, cv.CV_8UC4);
-                for (let i = 0; i < edges.rows; i++) {
-                    for (let j = 0; j < edges.cols; j++) {
-                        let val = edges.ucharPtr(i, j)[0];
-                        let px = dst.ucharPtr(i, j);
-                        if (val > 0) {
-                            px[0] = 0;   // R
-                            px[1] = 220; // G (cyan highlight)
-                            px[2] = 255; // B
-                            px[3] = 255; // Alpha
-                        } else {
-                            px[3] = 0;   // Transparent
-                        }
-                    }
+                if (!orb) {
+                    throw new Error('ORB tracker not initialized.');
                 }
-                cv.imshow(sketchCanvas, dst);
-                src.delete(); gray.delete(); edges.delete(); dst.delete();
+                let src = cv.imread(procCanvas);
+                let gray = new cv.Mat();
+                let mask = new cv.Mat();
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+
+                let kp = new cv.KeyPointVector();
+                let des = new cv.Mat();
+                orb.detectAndCompute(gray, mask, kp, des);
+
+                src.delete();
+                gray.delete();
+                mask.delete();
+
+                if (kp.size() < 25) {
+                    kp.delete();
+                    des.delete();
+                    showToast('Not enough detail! Draw a bolder scribble.');
+                    return;
+                }
+
+                refKeypoints = kp;
+                refDescriptors = des;
+                isTracking = true;
+                document.getElementById('track-btn-text').textContent = 'Reset Track';
+                document.getElementById('btn-track').classList.replace('bg-blue-600', 'bg-red-600');
+                setStatus('Tracking Active', 'bg-emerald-400');
+                showToast(`Locked ${kp.size()} scribble points!`);
             } catch (err) {
-                console.warn('Sketch filter error:', err);
+                console.error('Capture error:', err);
+                const msg = err && err.message ? err.message : String(err);
+                showToast(`Lock error: ${msg}`);
             }
         }
 
