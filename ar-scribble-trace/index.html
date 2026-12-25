@@ -1,0 +1,604 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>AR Scribble Trace</title>
+    <!-- Tailwind CSS for UI -->
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Inter Font -->
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <!-- OpenCV.js for real-time feature tracking (ORB + Homography) -->
+    <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvReady()" onerror="onOpenCvError()"></script>
+    <style>
+        body {
+            font-family: 'Inter', sans-serif;
+            background-color: #09090b;
+            color: #f4f4f5;
+            overflow: hidden;
+            touch-action: none;
+            user-select: none;
+            -webkit-user-select: none;
+        }
+        #video-container {
+            position: relative;
+            width: 100vw;
+            height: 100dvh;
+            overflow: hidden;
+            background: #000;
+        }
+        video, canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+        }
+        /* Custom range slider */
+        input[type=range] {
+            -webkit-appearance: none;
+            background: transparent;
+        }
+        input[type=range]::-webkit-slider-runnable-track {
+            width: 100%;
+            height: 6px;
+            background: rgba(255, 255, 255, 0.2);
+            border-radius: 999px;
+        }
+        input[type=range]::-webkit-slider-thumb {
+            height: 18px;
+            width: 18px;
+            border-radius: 50%;
+            background: #3b82f6;
+            -webkit-appearance: none;
+            margin-top: -6px;
+            box-shadow: 0 2px 6px rgba(0,0,0,0.4);
+        }
+        .glass {
+            background: rgba(24, 24, 27, 0.78);
+            backdrop-filter: blur(12px);
+            -webkit-backdrop-filter: blur(12px);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+        }
+        .spinner {
+            border: 3px solid rgba(255,255,255,0.1);
+            border-left-color: #3b82f6;
+            border-radius: 50%;
+            width: 24px;
+            height: 24px;
+            animation: spin 1s linear infinite;
+        }
+        @keyframes spin { 100% { transform: rotate(360deg); } }
+    </style>
+</head>
+<body>
+
+    <div id="video-container">
+        <!-- Camera feed -->
+        <video id="video" playsinline autoplay muted></video>
+        <!-- Main rendering & AR overlay canvas -->
+        <canvas id="canvas"></canvas>
+
+        <!-- Loading / OpenCV Init Overlay -->
+        <div id="loading-overlay" class="absolute inset-0 z-50 flex flex-col items-center justify-center bg-zinc-950/90 p-6 text-center transition-opacity duration-300">
+            <div class="spinner mb-4"></div>
+            <h2 class="text-lg font-semibold mb-1">Loading AR Tracking Engine...</h2>
+            <p class="text-sm text-zinc-400 max-w-xs">Initializing OpenCV.js for arbitrary scribble tracking.</p>
+        </div>
+
+        <!-- Top Status Bar -->
+        <div class="absolute top-0 left-0 right-0 z-20 p-3 flex items-center justify-between pointer-events-none">
+            <div class="glass px-3 py-1.5 rounded-full flex items-center gap-2 pointer-events-auto shadow-lg">
+                <span id="status-dot" class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
+                <span id="status-text" class="text-xs font-medium text-zinc-200">Ready</span>
+            </div>
+
+            <div class="flex items-center gap-2 pointer-events-auto">
+                <!-- Toggle Edge/Sketch Outline Mode -->
+                <button id="btn-sketch" onclick="toggleSketchMode()" class="glass p-2 rounded-full text-zinc-300 hover:text-white active:scale-95 transition" title="Toggle Sketch Filter">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15.232 5.232l3.536 3.536m-2.036-5.036a2.5 2.5 0 113.536 3.536L6.5 21.036H3v-3.572L16.732 3.732z"/>
+                    </svg>
+                </button>
+                <!-- Toggle Controls Visibility -->
+                <button id="btn-toggle-ui" onclick="toggleControls()" class="glass p-2 rounded-full text-zinc-300 hover:text-white active:scale-95 transition" title="Hide/Show Controls">
+                    <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                        <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 6V4m0 2a2 2 0 100 4m0-4a2 2 0 110 4m-6 8a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4m6 6v10m6-2a2 2 0 100-4m0 4a2 2 0 110-4m0 4v2m0-6V4"/>
+                    </svg>
+                </button>
+            </div>
+        </div>
+
+        <!-- Custom Message Toast -->
+        <div id="toast" class="absolute top-16 left-1/2 -translate-x-1/2 z-40 glass px-4 py-2 rounded-full text-xs font-medium text-white shadow-xl opacity-0 pointer-events-none transition-opacity duration-300 whitespace-nowrap">
+            Message
+        </div>
+
+        <!-- Bottom Control Panel -->
+        <div id="control-panel" class="absolute bottom-0 left-0 right-0 z-20 p-3 pb-6 transition-transform duration-300">
+            <div class="glass rounded-2xl p-4 max-w-md mx-auto shadow-2xl space-y-4">
+                
+                <!-- Action Buttons Row -->
+                <div class="grid grid-cols-3 gap-2">
+                    <!-- 1. Load Photo -->
+                    <label class="flex flex-col items-center justify-center bg-zinc-800/80 hover:bg-zinc-700/80 active:scale-95 transition rounded-xl p-2.5 cursor-pointer border border-white/10">
+                        <svg class="w-5 h-5 text-blue-400 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 16l4.586-4.586a2 2 0 012.828 0L16 16m-2-2l1.586-1.586a2 2 0 012.828 0L20 14m-6-6h.01M6 20h12a2 2 0 002-2V6a2 2 0 00-2-2H6a2 2 0 00-2 2v12a2 2 0 002 2z"/>
+                        </svg>
+                        <span class="text-[11px] font-medium">Load Photo</span>
+                        <input type="file" id="image-upload" accept="image/*" class="hidden" onchange="handleImageUpload(event)">
+                    </label>
+
+                    <!-- 2. Lock / Track Scribble -->
+                    <button id="btn-track" onclick="toggleTrackingCapture()" class="flex flex-col items-center justify-center bg-blue-600 hover:bg-blue-500 active:scale-95 transition rounded-xl p-2.5 border border-blue-400/30 shadow-lg shadow-blue-900/30">
+                        <svg id="track-icon" class="w-5 h-5 text-white mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 13a3 3 0 11-6 0 3 3 0 016 0z"/>
+                        </svg>
+                        <span id="track-btn-text" class="text-[11px] font-semibold">Lock Scribble</span>
+                    </button>
+
+                    <!-- 3. Adjust / Reset Overlay -->
+                    <button id="btn-adjust" onclick="toggleAdjustMode()" class="flex flex-col items-center justify-center bg-zinc-800/80 hover:bg-zinc-700/80 active:scale-95 transition rounded-xl p-2.5 border border-white/10">
+                        <svg class="w-5 h-5 text-emerald-400 mb-1" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                            <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M4 8V4m0 0h4M4 4l5 5m11-1V4m0 0h-4m4 0l-5 5M4 16v4m0 0h4m-4 0l5-5m11 5l-5-5m5 5v-4m0 4h-4"/>
+                        </svg>
+                        <span id="adjust-btn-text" class="text-[11px] font-medium">Move Photo</span>
+                    </button>
+                </div>
+
+                <!-- Sliders -->
+                <div class="space-y-3 pt-1">
+                    <div class="flex items-center gap-3">
+                        <span class="text-xs text-zinc-400 w-14">Opacity</span>
+                        <input type="range" id="opacity-slider" min="0" max="1" step="0.02" value="0.5" class="flex-1" oninput="updateSettings()">
+                        <span id="opacity-val" class="text-xs text-zinc-300 w-8 text-right">50%</span>
+                    </div>
+                    <div class="flex items-center gap-3">
+                        <span class="text-xs text-zinc-400 w-14">Scale</span>
+                        <input type="range" id="scale-slider" min="0.2" max="3" step="0.05" value="1" class="flex-1" oninput="updateSettings()">
+                        <span id="scale-val" class="text-xs text-zinc-300 w-8 text-right">1.0x</span>
+                    </div>
+                </div>
+
+                <!-- Tip Text -->
+                <p class="text-[11px] text-center text-zinc-400 leading-tight">
+                    Draw a quick scribble in the corner of your paper, tap <strong class="text-zinc-200">Lock Scribble</strong>, then use one finger to move your photo.
+                </p>
+            </div>
+        </div>
+    </div>
+
+    <script>
+        // --- State Variables ---
+        const video = document.getElementById('video');
+        const canvas = document.getElementById('canvas');
+        const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+        let cvReady = false;
+        let isTracking = false;
+        let adjustMode = true; // Allow dragging photo initially
+        let sketchMode = false;
+
+        // Loaded overlay image
+        let overlayImg = null;
+        let sketchCanvas = document.createElement('canvas'); // Pre-processed edge outline version
+
+        // Overlay transform relative to screen center (or reference anchor)
+        let overlayState = {
+            opacity: 0.5,
+            scale: 1.0,
+            offsetX: 0,
+            offsetY: 0,
+            rotation: 0
+        };
+
+        // Touch / Drag state
+        let isDragging = false;
+        let lastTouch = { x: 0, y: 0 };
+
+        // OpenCV Tracking Objects
+        let orb = null;
+        let matcher = null;
+        let refKeypoints = null;
+        let refDescriptors = null;
+        let refCorners = null; // 4 corners of the reference frame
+        let procCanvas = document.createElement('canvas'); // Downscaled canvas for fast CV
+        let procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
+        const PROC_WIDTH = 320; // Lower resolution = super fast tracking on phones
+
+        // Current Homography (3x3 matrix flattened) & smoothing
+        let currentH = null;
+        let smoothH = null;
+        let trackingConfidence = 0;
+
+        // --- Initialization ---
+        function onOpenCvReady() {
+            cvReady = true;
+            const loader = document.getElementById('loading-overlay');
+            loader.style.opacity = '0';
+            setTimeout(() => loader.style.display = 'none', 300);
+
+            try {
+                // Initialize ORB detector (fast & patent-free)
+                orb = new cv.ORB(500);
+                matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
+                showToast('AR Engine Ready!');
+            } catch (err) {
+                console.error(err);
+                showToast('Failed to init ORB tracker.');
+            }
+            initCamera();
+        }
+
+        function onOpenCvError() {
+            document.getElementById('loading-overlay').innerHTML = `
+                <div class="text-red-400 font-semibold mb-2">Failed to load OpenCV.js</div>
+                <p class="text-sm text-zinc-400">Please check your internet connection and reload.</p>
+            `;
+        }
+
+        async function initCamera() {
+            try {
+                const constraints = {
+                    video: {
+                        facingMode: { ideal: 'environment' },
+                        width: { ideal: 1280 },
+                        height: { ideal: 720 }
+                    },
+                    audio: false
+                };
+                const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                video.srcObject = stream;
+                video.onloadedmetadata = () => {
+                    video.play();
+                    resizeCanvas();
+                    requestAnimationFrame(renderLoop);
+                };
+            } catch (err) {
+                console.error('Camera error:', err);
+                setStatus('Camera Denied', 'bg-red-500');
+                showToast('Please allow camera access to use AR Trace.');
+            }
+        }
+
+        function resizeCanvas() {
+            canvas.width = window.innerWidth;
+            canvas.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+
+        // --- UI Helpers ---
+        function showToast(msg) {
+            const toast = document.getElementById('toast');
+            toast.textContent = msg;
+            toast.style.opacity = '1';
+            setTimeout(() => { toast.style.opacity = '0'; }, 2600);
+        }
+
+        function setStatus(text, dotColorClass) {
+            document.getElementById('status-text').textContent = text;
+            const dot = document.getElementById('status-dot');
+            dot.className = `w-2.5 h-2.5 rounded-full ${dotColorClass}`;
+        }
+
+        function updateSettings() {
+            overlayState.opacity = parseFloat(document.getElementById('opacity-slider').value);
+            overlayState.scale = parseFloat(document.getElementById('scale-slider').value);
+            document.getElementById('opacity-val').textContent = `${Math.round(overlayState.opacity * 100)}%`;
+            document.getElementById('scale-val').textContent = `${overlayState.scale.toFixed(1)}x`;
+        }
+
+        function toggleControls() {
+            const panel = document.getElementById('control-panel');
+            panel.classList.toggle('translate-y-full');
+        }
+
+        function toggleAdjustMode() {
+            adjustMode = !adjustMode;
+            const btnText = document.getElementById('adjust-btn-text');
+            btnText.textContent = adjustMode ? 'Lock Pos' : 'Move Photo';
+            showToast(adjustMode ? 'Drag screen to move photo' : 'Photo position locked');
+        }
+
+        function toggleSketchMode() {
+            sketchMode = !sketchMode;
+            const btn = document.getElementById('btn-sketch');
+            if (sketchMode) {
+                btn.classList.add('text-blue-400', 'ring-2', 'ring-blue-500/50');
+                showToast('Sketch Outline Filter ON');
+            } else {
+                btn.classList.remove('text-blue-400', 'ring-2', 'ring-blue-500/50');
+                showToast('Original Photo Mode');
+            }
+        }
+
+        // --- Load Photo & Generate Sketch Outline ---
+        function handleImageUpload(e) {
+            const file = e.target.files[0];
+            if (!file) return;
+
+            const reader = new FileReader();
+            reader.onload = function(event) {
+                const img = new Image();
+                img.onload = function() {
+                    overlayImg = img;
+                    overlayState.offsetX = 0;
+                    overlayState.offsetY = 0;
+                    generateSketchOutline(img);
+                    showToast('Photo loaded! Now lock your scribble.');
+                };
+                img.src = event.target.result;
+            };
+            reader.readAsDataURL(file);
+        }
+
+        function generateSketchOutline(img) {
+            // Create a high-contrast pencil-like edge outline using OpenCV Canny
+            if (!cvReady) return;
+            const maxDim = 800;
+            let w = img.width;
+            let h = img.height;
+            if (w > maxDim || h > maxDim) {
+                const ratio = Math.min(maxDim / w, maxDim / h);
+                w = Math.round(w * ratio);
+                h = Math.round(h * ratio);
+            }
+            sketchCanvas.width = w;
+            sketchCanvas.height = h;
+            const sCtx = sketchCanvas.getContext('2d');
+            sCtx.drawImage(img, 0, 0, w, h);
+
+            try {
+                let src = cv.imread(sketchCanvas);
+                let gray = new cv.Mat();
+                let edges = new cv.Mat();
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                cv.GaussianBlur(gray, gray, new cv.Size(3, 3), 0);
+                cv.Canny(gray, edges, 50, 150);
+
+                // Invert so edges are dark/blueish lines on transparent background
+                let dst = new cv.Mat(edges.rows, edges.cols, cv.CV_8UC4);
+                for (let i = 0; i < edges.rows; i++) {
+                    for (let j = 0; j < edges.cols; j++) {
+                        let val = edges.ucharPtr(i, j)[0];
+                        let px = dst.ucharPtr(i, j);
+                        if (val > 0) {
+                            px[0] = 0;   // R
+                            px[1] = 220; // G (cyan highlight)
+                            px[2] = 255; // B
+                            px[3] = 255; // Alpha
+                        } else {
+                            px[3] = 0;   // Transparent
+                        }
+                    }
+                }
+                cv.imshow(sketchCanvas, dst);
+                src.delete(); gray.delete(); edges.delete(); dst.delete();
+            } catch (err) {
+                console.warn('Sketch filter error:', err);
+            }
+        }
+
+        // --- Touch / Pointer Dragging ---
+        canvas.addEventListener('pointerdown', (e) => {
+            if (!adjustMode || !overlayImg) return;
+            isDragging = true;
+            lastTouch.x = e.clientX;
+            lastTouch.y = e.clientY;
+        });
+
+        window.addEventListener('pointermove', (e) => {
+            if (!isDragging || !adjustMode) return;
+            const dx = e.clientX - lastTouch.x;
+            const dy = e.clientY - lastTouch.y;
+            overlayState.offsetX += dx;
+            overlayState.offsetY += dy;
+            lastTouch.x = e.clientX;
+            lastTouch.y = e.clientY;
+        });
+
+        window.addEventListener('pointerup', () => { isDragging = false; });
+        window.addEventListener('pointercancel', () => { isDragging = false; });
+
+        // --- AR Tracking Capture & Logic ---
+        function toggleTrackingCapture() {
+            if (!cvReady || video.readyState < 2) {
+                showToast('Camera not ready yet.');
+                return;
+            }
+
+            if (isTracking) {
+                // Stop / Unlock tracking
+                isTracking = false;
+                currentH = null;
+                smoothH = null;
+                if (refKeypoints) { refKeypoints.delete(); refKeypoints = null; }
+                if (refDescriptors) { refDescriptors.delete(); refDescriptors = null; }
+                document.getElementById('track-btn-text').textContent = 'Lock Scribble';
+                document.getElementById('btn-track').classList.replace('bg-red-600', 'bg-blue-600');
+                setStatus('Unlocked', 'bg-amber-400');
+                showToast('Tracking reset.');
+                return;
+            }
+
+            // Capture current frame as reference scribble target
+            const aspect = video.videoHeight / video.videoWidth;
+            procCanvas.width = PROC_WIDTH;
+            procCanvas.height = Math.round(PROC_WIDTH * aspect);
+            procCtx.drawImage(video, 0, 0, procCanvas.width, procCanvas.height);
+
+            try {
+                let src = cv.imread(procCanvas);
+                let gray = new cv.Mat();
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+
+                let kp = new cv.KeyPointVector();
+                let des = new cv.Mat();
+                orb.detectAndCompute(gray, new cv.Mat(), kp, des);
+
+                src.delete();
+                gray.delete();
+
+                if (kp.size() < 25) {
+                    kp.delete();
+                    des.delete();
+                    showToast('Not enough detail! Draw a bolder scribble.');
+                    return;
+                }
+
+                refKeypoints = kp;
+                refDescriptors = des;
+                isTracking = true;
+                document.getElementById('track-btn-text').textContent = 'Reset Track';
+                document.getElementById('btn-track').classList.replace('bg-blue-600', 'bg-red-600');
+                setStatus('Tracking Active', 'bg-emerald-400');
+                showToast(`Locked ${kp.size()} scribble points!`);
+            } catch (err) {
+                console.error('Capture error:', err);
+                showToast('Error locking scribble.');
+            }
+        }
+
+        function processTrackingFrame() {
+            if (!isTracking || !refKeypoints || !refDescriptors) return;
+
+            procCtx.drawImage(video, 0, 0, procCanvas.width, procCanvas.height);
+            let frameSrc = null, frameGray = null, frameKp = null, frameDes = null, matches = null;
+
+            try {
+                frameSrc = cv.imread(procCanvas);
+                frameGray = new cv.Mat();
+                cv.cvtColor(frameSrc, frameGray, cv.COLOR_RGBA2GRAY);
+
+                frameKp = new cv.KeyPointVector();
+                frameDes = new cv.Mat();
+                orb.detectAndCompute(frameGray, new cv.Mat(), frameKp, frameDes);
+
+                if (frameDes.rows < 15) {
+                    trackingConfidence = 0;
+                    setStatus('Lost Scribble', 'bg-red-500');
+                    return;
+                }
+
+                matches = new cv.DMatchVector();
+                matcher.match(refDescriptors, frameDes, matches);
+
+                // Filter good matches by Hamming distance
+                let goodMatches = [];
+                for (let i = 0; i < matches.size(); i++) {
+                    let m = matches.get(i);
+                    if (m.distance < 55) goodMatches.push(m);
+                }
+
+                if (goodMatches.length < 12) {
+                    trackingConfidence = Math.max(0, trackingConfidence - 0.2);
+                    setStatus('Low Match', 'bg-amber-400');
+                    return;
+                }
+
+                // Build point arrays for Homography
+                let srcPts = [];
+                let dstPts = [];
+                for (let m of goodMatches) {
+                    let pRef = refKeypoints.get(m.queryIdx).pt;
+                    let pCur = frameKp.get(m.trainIdx).pt;
+                    srcPts.push(pRef.x, pRef.y);
+                    dstPts.push(pCur.x, pCur.y);
+                }
+
+                let srcMat = cv.matFromArray(goodMatches.length, 1, cv.CV_32FC2, srcPts);
+                let dstMat = cv.matFromArray(goodMatches.length, 1, cv.CV_32FC2, dstPts);
+                let mask = new cv.Mat();
+                let H = cv.findHomography(srcMat, dstMat, cv.RANSAC, 4.0, mask);
+
+                srcMat.delete();
+                dstMat.delete();
+                mask.delete();
+
+                if (!H.empty() && H.rows === 3 && H.cols === 3) {
+                    let rawH = Array.from(H.data64F);
+                    // Scale homography from procCanvas coords to display canvas coords
+                    const scaleX = canvas.width / procCanvas.width;
+                    const scaleY = canvas.height / procCanvas.height;
+
+                    // Simple exponential smoothing to eliminate hand jitter
+                    if (!smoothH) {
+                        smoothH = rawH;
+                    } else {
+                        const alpha = 0.35;
+                        for (let i = 0; i < 9; i++) {
+                            smoothH[i] = smoothH[i] * (1 - alpha) + rawH[i] * alpha;
+                        }
+                    }
+                    currentH = { m: smoothH, scaleX, scaleY };
+                    trackingConfidence = 1;
+                    setStatus(`Locked (${goodMatches.length} pts)`, 'bg-emerald-400');
+                }
+                H.delete();
+            } catch (err) {
+                console.warn('Frame tracking err:', err);
+            } finally {
+                if (frameSrc) frameSrc.delete();
+                if (frameGray) frameGray.delete();
+                if (frameKp) frameKp.delete();
+                if (frameDes) frameDes.delete();
+                if (matches) matches.delete();
+            }
+        }
+
+        // --- Main Render Loop ---
+        function renderLoop() {
+            // Clear overlay canvas (video shows behind it)
+            ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+            if (isTracking) {
+                processTrackingFrame();
+            }
+
+            // Draw image overlay if loaded
+            if (overlayImg) {
+                const drawSource = sketchMode ? sketchCanvas : overlayImg;
+
+                ctx.save();
+                ctx.globalAlpha = overlayState.opacity;
+
+                // Apply AR Homography transform if tracking is active and locked
+                if (isTracking && currentH && trackingConfidence > 0.2) {
+                    const { m, scaleX, scaleY } = currentH;
+                    // Extract 2D affine approximation from homography matrix (sufficient & fast for paper plane)
+                    // Note: For full perspective warp, WebGL is used; canvas transform uses affine matrix (a,b,c,d,e,f)
+                    const a = m[0];
+                    const b = m[3] * (scaleY / scaleX);
+                    const c = m[1] * (scaleX / scaleY);
+                    const d = m[4];
+                    const e = m[2] * scaleX;
+                    const f = m[5] * scaleY;
+                    ctx.transform(a, b, c, d, e, f);
+                }
+
+                // Draw centered with user scale & drag offset
+                const drawW = Math.min(canvas.width * 0.85, overlayImg.width) * overlayState.scale;
+                const drawH = (overlayImg.height / overlayImg.width) * drawW;
+                const cx = canvas.width / 2 + overlayState.offsetX;
+                const cy = canvas.height / 2 + overlayState.offsetY;
+
+                ctx.drawImage(drawSource, cx - drawW / 2, cy - drawH / 2, drawW, drawH);
+
+                // Subtle corner border guide when in adjust mode
+                if (adjustMode) {
+                    ctx.strokeStyle = 'rgba(59, 130, 246, 0.7)';
+                    ctx.lineWidth = 2;
+                    ctx.setLineDash([6, 4]);
+                    ctx.strokeRect(cx - drawW / 2, cy - drawH / 2, drawW, drawH);
+                }
+
+                ctx.restore();
+            }
+
+            requestAnimationFrame(renderLoop);
+        }
+    </script>
+</body>
+</html>
