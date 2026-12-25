@@ -207,7 +207,7 @@
         let refCorners = null; // 4 corners of the reference frame
         let procCanvas = document.createElement('canvas'); // Downscaled canvas for fast CV
         let procCtx = procCanvas.getContext('2d', { willReadFrequently: true });
-        const PROC_WIDTH = 320; // Lower resolution = super fast tracking on phones
+        const PROC_WIDTH = 400; // Higher resolution for sharper scribble keypoints
 
         // Current Homography (3x3 matrix flattened) & smoothing
         let currentH = null;
@@ -275,9 +275,10 @@
             setTimeout(() => loader.style.display = 'none', 300);
 
             try {
-                // Initialize ORB detector (fast & patent-free)
-                orb = new cv.ORB(500);
-                matcher = new cv.BFMatcher(cv.NORM_HAMMING, true);
+                // Initialize ORB detector (more features = better lock on paper)
+                orb = new cv.ORB(800);
+                // Disable crossCheck so we can use Lowe's ratio test via knnMatch
+                matcher = new cv.BFMatcher(cv.NORM_HAMMING, false);
                 showToast('AR Engine Ready!');
             } catch (err) {
                 console.error(err);
@@ -404,40 +405,36 @@
             sCtx.drawImage(img, 0, 0, w, h);
 
             try {
-                if (!orb) {
-                    throw new Error('ORB tracker not initialized.');
-                }
-                let src = cv.imread(procCanvas);
+                let src = cv.imread(sketchCanvas);
                 let gray = new cv.Mat();
-                let mask = new cv.Mat();
-                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                let edges = new cv.Mat();
+                let out = new cv.Mat();
 
-                let kp = new cv.KeyPointVector();
-                let des = new cv.Mat();
-                orb.detectAndCompute(gray, mask, kp, des);
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                cv.GaussianBlur(gray, gray, new cv.Size(3, 3), 0);
+                cv.Canny(gray, edges, 50, 150);
+                cv.cvtColor(edges, out, cv.COLOR_GRAY2RGBA);
+
+                // Make background transparent and turn edges bright cyan for easy tracing
+                const data = out.data;
+                for (let i = 0; i < data.length; i += 4) {
+                    if (data[i] > 100) {
+                        data[i] = 34;      // R
+                        data[i + 1] = 211; // G
+                        data[i + 2] = 238; // B
+                        data[i + 3] = 255; // A
+                    } else {
+                        data[i + 3] = 0;   // Transparent
+                    }
+                }
+                cv.imshow(sketchCanvas, out);
 
                 src.delete();
                 gray.delete();
-                mask.delete();
-
-                if (kp.size() < 25) {
-                    kp.delete();
-                    des.delete();
-                    showToast('Not enough detail! Draw a bolder scribble.');
-                    return;
-                }
-
-                refKeypoints = kp;
-                refDescriptors = des;
-                isTracking = true;
-                document.getElementById('track-btn-text').textContent = 'Reset Track';
-                document.getElementById('btn-track').classList.replace('bg-blue-600', 'bg-red-600');
-                setStatus('Tracking Active', 'bg-emerald-400');
-                showToast(`Locked ${kp.size()} scribble points!`);
+                edges.delete();
+                out.delete();
             } catch (err) {
-                console.error('Capture error:', err);
-                const msg = err && err.message ? err.message : String(err);
-                showToast(`Lock error: ${msg}`);
+                console.warn('Sketch filter error:', err);
             }
         }
 
@@ -492,14 +489,16 @@
             try {
                 let src = cv.imread(procCanvas);
                 let gray = new cv.Mat();
+                let mask = new cv.Mat();
                 cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
 
                 let kp = new cv.KeyPointVector();
                 let des = new cv.Mat();
-                orb.detectAndCompute(gray, new cv.Mat(), kp, des);
+                orb.detectAndCompute(gray, mask, kp, des);
 
                 src.delete();
                 gray.delete();
+                mask.delete();
 
                 if (kp.size() < 25) {
                     kp.delete();
@@ -510,6 +509,9 @@
 
                 refKeypoints = kp;
                 refDescriptors = des;
+                currentH = null;
+                smoothH = null;
+                trackingConfidence = 0;
                 isTracking = true;
                 document.getElementById('track-btn-text').textContent = 'Reset Track';
                 document.getElementById('btn-track').classList.replace('bg-blue-600', 'bg-red-600');
@@ -517,7 +519,8 @@
                 showToast(`Locked ${kp.size()} scribble points!`);
             } catch (err) {
                 console.error('Capture error:', err);
-                showToast('Error locking scribble.');
+                const msg = err && err.message ? err.message : String(err);
+                showToast(`Lock error: ${msg}`);
             }
         }
 
@@ -525,35 +528,42 @@
             if (!isTracking || !refKeypoints || !refDescriptors) return;
 
             procCtx.drawImage(video, 0, 0, procCanvas.width, procCanvas.height);
-            let frameSrc = null, frameGray = null, frameKp = null, frameDes = null, matches = null;
+            let frameSrc = null, frameGray = null, frameMask = null, frameKp = null, frameDes = null, knnMatches = null;
 
             try {
                 frameSrc = cv.imread(procCanvas);
                 frameGray = new cv.Mat();
+                frameMask = new cv.Mat();
                 cv.cvtColor(frameSrc, frameGray, cv.COLOR_RGBA2GRAY);
 
                 frameKp = new cv.KeyPointVector();
                 frameDes = new cv.Mat();
-                orb.detectAndCompute(frameGray, new cv.Mat(), frameKp, frameDes);
+                orb.detectAndCompute(frameGray, frameMask, frameKp, frameDes);
 
                 if (frameDes.rows < 15) {
-                    trackingConfidence = 0;
+                    trackingConfidence = Math.max(0, trackingConfidence - 0.15);
                     setStatus('Lost Scribble', 'bg-red-500');
                     return;
                 }
 
-                matches = new cv.DMatchVector();
-                matcher.match(refDescriptors, frameDes, matches);
+                // Use knnMatch + Lowe's Ratio Test to reject ambiguous matches
+                knnMatches = new cv.DMatchVectorVector();
+                matcher.knnMatch(refDescriptors, frameDes, knnMatches, 2);
 
-                // Filter good matches by Hamming distance
                 let goodMatches = [];
-                for (let i = 0; i < matches.size(); i++) {
-                    let m = matches.get(i);
-                    if (m.distance < 55) goodMatches.push(m);
+                for (let i = 0; i < knnMatches.size(); i++) {
+                    const pair = knnMatches.get(i);
+                    if (pair.size() === 2) {
+                        const m = pair.get(0);
+                        const n = pair.get(1);
+                        if (m.distance < 0.75 * n.distance && m.distance < 65) {
+                            goodMatches.push(m);
+                        }
+                    }
                 }
 
-                if (goodMatches.length < 12) {
-                    trackingConfidence = Math.max(0, trackingConfidence - 0.2);
+                if (goodMatches.length < 10) {
+                    trackingConfidence = Math.max(0, trackingConfidence - 0.12);
                     setStatus('Low Match', 'bg-amber-400');
                     return;
                 }
@@ -571,30 +581,50 @@
                 let srcMat = cv.matFromArray(goodMatches.length, 1, cv.CV_32FC2, srcPts);
                 let dstMat = cv.matFromArray(goodMatches.length, 1, cv.CV_32FC2, dstPts);
                 let mask = new cv.Mat();
-                let H = cv.findHomography(srcMat, dstMat, cv.RANSAC, 4.0, mask);
+                let H = cv.findHomography(srcMat, dstMat, cv.RANSAC, 3.0, mask);
+
+                // Count RANSAC inliers for true geometric stability
+                let inliers = 0;
+                for (let i = 0; i < mask.rows; i++) {
+                    if (mask.data[i] === 1) inliers++;
+                }
 
                 srcMat.delete();
                 dstMat.delete();
                 mask.delete();
 
-                if (!H.empty() && H.rows === 3 && H.cols === 3) {
+                if (!H.empty() && H.rows === 3 && H.cols === 3 && inliers >= 8) {
                     let rawH = Array.from(H.data64F);
-                    // Scale homography from procCanvas coords to display canvas coords
-                    const scaleX = canvas.width / procCanvas.width;
-                    const scaleY = canvas.height / procCanvas.height;
+                    const h8 = rawH[8];
 
-                    // Simple exponential smoothing to eliminate hand jitter
-                    if (!smoothH) {
-                        smoothH = rawH;
-                    } else {
-                        const alpha = 0.35;
-                        for (let i = 0; i < 9; i++) {
-                            smoothH[i] = smoothH[i] * (1 - alpha) + rawH[i] * alpha;
+                    // Normalize homography by H[2][2] and reject degenerate matrices
+                    if (Math.abs(h8) > 1e-6) {
+                        for (let i = 0; i < 9; i++) rawH[i] /= h8;
+
+                        // Check 2x2 determinant to reject wild flipping / extreme scaling
+                        const det = rawH[0] * rawH[4] - rawH[1] * rawH[3];
+                        if (det > 0.2 && det < 5.0) {
+                            const scaleX = canvas.width / procCanvas.width;
+                            const scaleY = canvas.height / procCanvas.height;
+
+                            if (!smoothH) {
+                                smoothH = rawH;
+                            } else {
+                                // Adaptive smoothing: steady hand = heavy damping, fast pan = snappy response
+                                const moveDist = Math.hypot(rawH[2] - smoothH[2], rawH[5] - smoothH[5]);
+                                const alpha = moveDist < 2.5 ? 0.12 : Math.min(0.55, 0.12 + moveDist * 0.03);
+                                for (let i = 0; i < 9; i++) {
+                                    smoothH[i] = smoothH[i] * (1 - alpha) + rawH[i] * alpha;
+                                }
+                            }
+                            currentH = { m: smoothH, scaleX, scaleY };
+                            trackingConfidence = 1;
+                            setStatus(`Locked (${inliers} inliers)`, 'bg-emerald-400');
                         }
                     }
-                    currentH = { m: smoothH, scaleX, scaleY };
-                    trackingConfidence = 1;
-                    setStatus(`Locked (${goodMatches.length} pts)`, 'bg-emerald-400');
+                } else {
+                    trackingConfidence = Math.max(0, trackingConfidence - 0.1);
+                    setStatus('Re-locking...', 'bg-amber-400');
                 }
                 H.delete();
             } catch (err) {
@@ -602,9 +632,10 @@
             } finally {
                 if (frameSrc) frameSrc.delete();
                 if (frameGray) frameGray.delete();
+                if (frameMask) frameMask.delete();
                 if (frameKp) frameKp.delete();
                 if (frameDes) frameDes.delete();
-                if (matches) matches.delete();
+                if (knnMatches) knnMatches.delete();
             }
         }
 
