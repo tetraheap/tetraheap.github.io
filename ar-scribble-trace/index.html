@@ -180,6 +180,23 @@
                     </button>
                 </div>
 
+                <!-- Stroke Diff Controls -->
+                <div class="space-y-2">
+                    <button id="btn-stroke-diff" onclick="toggleStrokeDiff()" class="w-full flex items-center justify-center bg-zinc-800/80 hover:bg-zinc-700/80 active:scale-95 transition rounded-xl px-3 py-2 border border-white/10">
+                        <span class="text-[11px] font-medium">Stroke Diff</span>
+                    </button>
+                    <div id="stroke-diff-controls" class="hidden space-y-2">
+                        <div class="flex items-center gap-3">
+                            <span class="text-xs text-zinc-400 w-14">Stroke</span>
+                            <input type="range" id="stroke-sens-slider" min="1" max="100" step="1" value="72" class="flex-1" oninput="updateStrokeSensitivity()">
+                            <span id="stroke-sens-val" class="text-xs text-zinc-300 w-8 text-right">72</span>
+                        </div>
+                        <button id="btn-reset-base" onclick="resetStrokeBaseline()" class="w-full flex items-center justify-center bg-zinc-800/80 hover:bg-zinc-700/80 active:scale-95 transition rounded-xl px-3 py-2 border border-white/10">
+                            <span class="text-[11px] font-medium">Reset Base</span>
+                        </button>
+                    </div>
+                </div>
+
                 <!-- Sliders -->
                 <div class="space-y-3 pt-1">
                     <div class="flex items-center gap-3">
@@ -227,6 +244,12 @@
         let smoothedPageQuad = null;
         let lastPageContour = null;
         let pageQuadMisses = 0;
+        let strokeDiffMode = false;
+        let strokeSensitivity = 72;
+        let refBaselineNorm = null;
+        let lastStrokeDiffAt = 0;
+        const diffCanvas = document.createElement('canvas');
+        const diffCtx = diffCanvas.getContext('2d');
 
         // Loaded overlay image
         let overlayImg = null;
@@ -477,6 +500,7 @@
             lastLockInliers = [];
             if (refKeypoints) { refKeypoints.delete(); refKeypoints = null; }
             if (refDescriptors) { refDescriptors.delete(); refDescriptors = null; }
+            clearStrokeBaseline();
             document.getElementById('track-btn-text').textContent = 'Lock Scribble';
             document.getElementById('btn-track').classList.replace('bg-red-600', 'bg-blue-600');
             setStatus('Unlocked', 'bg-amber-400');
@@ -499,6 +523,7 @@
                 activeLensIndex = index;
                 updateLensButton();
                 unlockTrackingForCameraChange();
+                clearStrokeBaseline();
                 attachStream(stream);
                 showToast('Lens ' + lens.uiLabel);
             } catch (err) {
@@ -710,6 +735,99 @@
                 pageQuadMisses = 0;
             }
             showToast(pageEdgesMode ? 'Page Edges on' : 'Page Edges off');
+        }
+
+        function clearStrokeBaseline() {
+            if (refBaselineNorm) {
+                refBaselineNorm.delete();
+                refBaselineNorm = null;
+            }
+            if (diffCtx && diffCanvas.width && diffCanvas.height) {
+                diffCtx.clearRect(0, 0, diffCanvas.width, diffCanvas.height);
+            }
+        }
+
+        function updateStrokeDiffControls() {
+            const panel = document.getElementById('stroke-diff-controls');
+            if (!panel) return;
+            if (strokeDiffMode) panel.classList.remove('hidden');
+            else panel.classList.add('hidden');
+        }
+
+        function updateStrokeSensitivity() {
+            strokeSensitivity = parseInt(document.getElementById('stroke-sens-slider').value, 10) || 72;
+            document.getElementById('stroke-sens-val').textContent = String(strokeSensitivity);
+        }
+
+        function makeIlluminationNorm(gray) {
+            let blur = null, gray16 = null, blur16 = null, diff16 = null, bias = null, norm = null;
+            try {
+                blur = new cv.Mat();
+                cv.GaussianBlur(gray, blur, new cv.Size(21, 21), 0);
+                gray16 = new cv.Mat();
+                blur16 = new cv.Mat();
+                gray.convertTo(gray16, cv.CV_16S);
+                blur.convertTo(blur16, cv.CV_16S);
+                diff16 = new cv.Mat();
+                cv.subtract(gray16, blur16, diff16);
+                bias = new cv.Mat(diff16.rows, diff16.cols, cv.CV_16S, new cv.Scalar(128));
+                cv.add(diff16, bias, diff16);
+                norm = new cv.Mat();
+                diff16.convertTo(norm, cv.CV_8U);
+                const out = norm;
+                norm = null;
+                return out;
+            } finally {
+                if (blur) blur.delete();
+                if (gray16) gray16.delete();
+                if (blur16) blur16.delete();
+                if (diff16) diff16.delete();
+                if (bias) bias.delete();
+                if (norm) norm.delete();
+            }
+        }
+
+        function captureStrokeBaseline() {
+            if (!cvReady || !captureProcFrame()) return false;
+            let src = null, gray = null, norm = null;
+            try {
+                src = cv.imread(procCanvas);
+                gray = new cv.Mat();
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                norm = makeIlluminationNorm(gray);
+                clearStrokeBaseline();
+                refBaselineNorm = norm;
+                norm = null;
+                return true;
+            } catch (err) {
+                return false;
+            } finally {
+                if (src) src.delete();
+                if (gray) gray.delete();
+                if (norm) norm.delete();
+            }
+        }
+
+        function toggleStrokeDiff() {
+            strokeDiffMode = !strokeDiffMode;
+            setButtonActive(document.getElementById('btn-stroke-diff'), strokeDiffMode);
+            updateStrokeDiffControls();
+            if (strokeDiffMode) {
+                if (!refBaselineNorm) {
+                    if (captureStrokeBaseline()) showToast('Stroke Diff on. Baseline captured.');
+                    else showToast('Stroke Diff on. Waiting for camera.');
+                } else {
+                    showToast('Stroke Diff on');
+                }
+            } else {
+                if (diffCanvas.width && diffCanvas.height) diffCtx.clearRect(0, 0, diffCanvas.width, diffCanvas.height);
+                showToast('Stroke Diff off');
+            }
+        }
+
+        function resetStrokeBaseline() {
+            if (captureStrokeBaseline()) showToast('Baseline reset');
+            else showToast('Camera not ready yet.');
         }
 
         function toggleSketchMode() {
@@ -963,6 +1081,7 @@
                 lastLockInliers = [];
                 if (refKeypoints) { refKeypoints.delete(); refKeypoints = null; }
                 if (refDescriptors) { refDescriptors.delete(); refDescriptors = null; }
+                clearStrokeBaseline();
                 document.getElementById('track-btn-text').textContent = 'Lock Scribble';
                 document.getElementById('btn-track').classList.replace('bg-red-600', 'bg-blue-600');
                 setStatus('Unlocked', 'bg-amber-400');
@@ -1009,6 +1128,7 @@
                 smoothH = null;
                 trackingConfidence = 0;
                 isTracking = true;
+                captureStrokeBaseline();
                 document.getElementById('track-btn-text').textContent = 'Reset Track';
                 document.getElementById('btn-track').classList.replace('bg-blue-600', 'bg-red-600');
                 setStatus('Tracking Active', 'bg-emerald-400');
@@ -1160,6 +1280,11 @@
 
             if (pageEdgesMode) {
                 updatePageEdges();
+            }
+
+            if (strokeDiffMode) {
+                updateStrokeDiff();
+                drawStrokeDiff();
             }
 
             // Draw image overlay if loaded
@@ -1399,6 +1524,90 @@
                 if (approx) approx.delete();
                 if (best) best.delete();
             }
+        }
+
+        function updateStrokeDiff() {
+            const now = performance.now();
+            if (now - lastStrokeDiffAt < 70) return;
+            lastStrokeDiffAt = now;
+
+            if (!cvReady || video.readyState < 2) return;
+            if (!refBaselineNorm) {
+                captureStrokeBaseline();
+                if (!refBaselineNorm) return;
+            }
+            if (!procCapturedThisFrame && !captureProcFrame()) return;
+            if (refBaselineNorm.cols !== procCanvas.width || refBaselineNorm.rows !== procCanvas.height) {
+                if (!captureStrokeBaseline()) return;
+            }
+
+            let src = null, gray = null, liveNorm = null;
+            let H = null, warped = null, white = null, warpedMask = null;
+            let diff = null, blurred = null;
+            try {
+                src = cv.imread(procCanvas);
+                gray = new cv.Mat();
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                liveNorm = makeIlluminationNorm(gray);
+
+                warped = new cv.Mat();
+                const useWarp = isTracking && currentH && currentH.m && currentH.m.length === 9;
+                if (useWarp) {
+                    H = cv.matFromArray(3, 3, cv.CV_64F, currentH.m);
+                    const dsize = new cv.Size(procCanvas.width, procCanvas.height);
+                    cv.warpPerspective(refBaselineNorm, warped, H, dsize, cv.INTER_LINEAR, cv.BORDER_CONSTANT, new cv.Scalar(0));
+                    white = new cv.Mat(refBaselineNorm.rows, refBaselineNorm.cols, cv.CV_8UC1, new cv.Scalar(255));
+                    warpedMask = new cv.Mat();
+                    cv.warpPerspective(white, warpedMask, H, dsize, cv.INTER_NEAREST, cv.BORDER_CONSTANT, new cv.Scalar(0));
+                } else {
+                    refBaselineNorm.copyTo(warped);
+                    warpedMask = new cv.Mat(liveNorm.rows, liveNorm.cols, cv.CV_8UC1, new cv.Scalar(255));
+                }
+
+                diff = new cv.Mat();
+                cv.subtract(warped, liveNorm, diff);
+                blurred = new cv.Mat();
+                cv.GaussianBlur(diff, blurred, new cv.Size(3, 3), 0);
+
+                const thresh = Math.max(2, Math.round(22 - strokeSensitivity * 0.18));
+                const gain = 4 + strokeSensitivity * 0.08;
+                if (diffCanvas.width !== procCanvas.width || diffCanvas.height !== procCanvas.height) {
+                    diffCanvas.width = procCanvas.width;
+                    diffCanvas.height = procCanvas.height;
+                }
+                const image = diffCtx.createImageData(diffCanvas.width, diffCanvas.height);
+                const diffData = blurred.data;
+                const maskData = warpedMask.data;
+                for (let i = 0, p = 0; i < diffData.length; i++, p += 4) {
+                    const valid = maskData[i] > 127;
+                    const value = valid ? diffData[i] : 0;
+                    if (value > thresh) {
+                        const alpha = Math.min(255, Math.round((value - thresh) * gain));
+                        image.data[p] = 244;
+                        image.data[p + 1] = 63;
+                        image.data[p + 2] = 94;
+                        image.data[p + 3] = alpha;
+                    }
+                }
+                diffCtx.putImageData(image, 0, 0);
+            } catch (err) {
+                // Keep the previous overlay if a frame fails.
+            } finally {
+                if (src) src.delete();
+                if (gray) gray.delete();
+                if (liveNorm) liveNorm.delete();
+                if (H) H.delete();
+                if (warped) warped.delete();
+                if (white) white.delete();
+                if (warpedMask) warpedMask.delete();
+                if (diff) diff.delete();
+                if (blurred) blurred.delete();
+            }
+        }
+
+        function drawStrokeDiff() {
+            if (!diffCanvas.width || !diffCanvas.height) return;
+            ctx.drawImage(diffCanvas, videoRect.x, videoRect.y, videoRect.width, videoRect.height);
         }
 
         function drawPageEdges() {
