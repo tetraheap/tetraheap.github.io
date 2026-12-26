@@ -34,7 +34,13 @@
             left: 0;
             width: 100%;
             height: 100%;
-            object-fit: cover;
+        }
+        video {
+            object-fit: contain;
+            background: #000;
+        }
+        canvas {
+            object-fit: fill;
         }
         /* Custom range slider */
         input[type=range] {
@@ -95,7 +101,7 @@
                 <span id="status-text" class="text-xs font-medium text-zinc-200">Ready</span>
             </div>
 
-            <div class="flex items-center gap-2 pointer-events-auto">
+            <div class="flex items-center gap-1.5 pointer-events-auto">
                 <!-- Toggle Edge/Sketch Outline Mode -->
                 <button id="btn-sketch" onclick="toggleSketchMode()" class="glass p-2 rounded-full text-zinc-300 hover:text-white active:scale-95 transition" title="Toggle Sketch Filter">
                     <svg class="w-5 h-5" fill="none" stroke="currentColor" viewBox="0 0 24 24">
@@ -108,6 +114,14 @@
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 3l7 4v5c0 5-3.5 8-7 9-3.5-1-7-4-7-9V7l7-4z"/>
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9.5 12.5l1.8 1.8 3.7-3.8"/>
                     </svg>
+                </button>
+                <!-- Toggle Page Edges -->
+                <button id="btn-page-edges" onclick="togglePageEdges()" class="glass px-2 py-2 rounded-full text-zinc-300 hover:text-white active:scale-95 transition" title="Toggle Page Edges">
+                    <span class="text-[10px] font-semibold tracking-wide">Edges</span>
+                </button>
+                <!-- Cycle rear lenses -->
+                <button id="btn-lens" onclick="cycleLens()" class="glass px-2 py-2 rounded-full text-zinc-300 hover:text-white active:scale-95 transition" title="Switch rear lens">
+                    <span id="lens-label" class="text-[10px] font-semibold tracking-wide">1x</span>
                 </button>
                 <!-- Toggle Controls Visibility -->
                 <button id="btn-toggle-ui" onclick="toggleControls()" class="glass p-2 rounded-full text-zinc-300 hover:text-white active:scale-95 transition" title="Hide/Show Controls">
@@ -201,6 +215,18 @@
         let showLockAreas = false;
         let paintLockMode = false;
         let lockMaskHasPaint = false;
+        let pageEdgesMode = false;
+        let renderLoopStarted = false;
+        let currentStream = null;
+        let rearLenses = [];
+        let activeLensIndex = 0;
+        let videoRect = { x: 0, y: 0, width: 1, height: 1 };
+        let procFrameStamp = 0;
+        let pageEdgeFrame = 0;
+        let lastPageEdgeAt = 0;
+        let smoothedPageQuad = null;
+        let lastPageContour = null;
+        let pageQuadMisses = 0;
 
         // Loaded overlay image
         let overlayImg = null;
@@ -322,27 +348,248 @@
             `;
         }
 
+        function isPortraitOrientation() {
+            return window.innerHeight >= window.innerWidth;
+        }
+
+        function cameraSizeConstraints() {
+            if (isPortraitOrientation()) {
+                return { width: { ideal: 1080 }, height: { ideal: 1440 } };
+            }
+            return { width: { ideal: 1440 }, height: { ideal: 1080 } };
+        }
+
+        function stopStream(stream) {
+            if (!stream) return;
+            stream.getTracks().forEach((track) => {
+                try { track.stop(); } catch (err) {}
+            });
+        }
+
+        function attachStream(stream) {
+            currentStream = stream;
+            video.srcObject = stream;
+            video.onloadedmetadata = () => {
+                video.play();
+                resizeCanvas();
+                if (!renderLoopStarted) {
+                    renderLoopStarted = true;
+                    requestAnimationFrame(renderLoop);
+                }
+            };
+        }
+
+        async function applyMinZoom(stream) {
+            const track = stream && stream.getVideoTracks()[0];
+            if (!track || typeof track.getCapabilities !== 'function') return;
+            try {
+                const caps = track.getCapabilities() || {};
+                if (caps.zoom && typeof caps.zoom.min === 'number') {
+                    await track.applyConstraints({ advanced: [{ zoom: caps.zoom.min }] });
+                }
+            } catch (err) {
+                // Some devices expose zoom without allowing a min constraint.
+            }
+        }
+
+        function isFrontCameraLabel(label) {
+            return /front|user|facetime|selfie/i.test(label || '');
+        }
+
+        function isRearCameraLabel(label) {
+            return /back|rear|environment|ultra|wide|telephoto|camera2\s*[0-9]/i.test(label || '');
+        }
+
+        function lensSortKey(label) {
+            const l = (label || '').toLowerCase();
+            if (/ultra|0\.5|uw\b/.test(l)) return 0;
+            if (/tele|2x|3x|5x|telephoto/.test(l)) return 2;
+            return 1;
+        }
+
+        function lensUiLabel(label, index) {
+            const l = (label || '').toLowerCase();
+            if (/ultra|0\.5/.test(l)) return '0.5x';
+            if (/3x|tele.*3/.test(l)) return '3x';
+            if (/tele|2x|telephoto/.test(l)) return '2x';
+            if (/wide|1x|back|rear|environment|camera2/.test(l)) return '1x';
+            return 'Lens ' + (index + 1);
+        }
+
+        function updateLensButton() {
+            const labelEl = document.getElementById('lens-label');
+            if (!labelEl) return;
+            const lens = rearLenses[activeLensIndex];
+            labelEl.textContent = lens ? lens.uiLabel : '1x';
+        }
+
+        async function refreshRearLenses() {
+            rearLenses = [];
+            activeLensIndex = 0;
+            if (!navigator.mediaDevices || typeof navigator.mediaDevices.enumerateDevices !== 'function') {
+                updateLensButton();
+                return;
+            }
+            try {
+                const devices = await navigator.mediaDevices.enumerateDevices();
+                const inputs = devices.filter((d) => d.kind === 'videoinput');
+                const labeled = inputs.filter((d) => d.label);
+                let candidates = inputs;
+                if (labeled.length) {
+                    const rear = inputs.filter((d) => isRearCameraLabel(d.label));
+                    candidates = rear.length ? rear : inputs.filter((d) => !isFrontCameraLabel(d.label));
+                }
+                if (!candidates.length) candidates = inputs;
+                candidates = candidates.slice().sort((a, b) => lensSortKey(a.label) - lensSortKey(b.label));
+                const used = {};
+                rearLenses = candidates.map((device, index) => {
+                    let uiLabel = lensUiLabel(device.label, index);
+                    used[uiLabel] = (used[uiLabel] || 0) + 1;
+                    if (used[uiLabel] > 1) uiLabel = uiLabel + '·' + used[uiLabel];
+                    return { deviceId: device.deviceId, label: device.label || '', uiLabel };
+                });
+                const currentId = currentStream && currentStream.getVideoTracks()[0] && currentStream.getVideoTracks()[0].getSettings
+                    ? currentStream.getVideoTracks()[0].getSettings().deviceId
+                    : null;
+                const match = rearLenses.findIndex((lens) => lens.deviceId && lens.deviceId === currentId);
+                activeLensIndex = match >= 0 ? match : 0;
+            } catch (err) {
+                rearLenses = [];
+            }
+            updateLensButton();
+        }
+
+        async function openLensStream(deviceId) {
+            const size = cameraSizeConstraints();
+            const videoConstraints = deviceId
+                ? { deviceId: { exact: deviceId }, ...size }
+                : { facingMode: { ideal: 'environment' }, ...size };
+            const stream = await navigator.mediaDevices.getUserMedia({ video: videoConstraints, audio: false });
+            await applyMinZoom(stream);
+            return stream;
+        }
+
+        function unlockTrackingForCameraChange() {
+            if (!isTracking) return;
+            isTracking = false;
+            currentH = null;
+            smoothH = null;
+            lastLockInliers = [];
+            if (refKeypoints) { refKeypoints.delete(); refKeypoints = null; }
+            if (refDescriptors) { refDescriptors.delete(); refDescriptors = null; }
+            document.getElementById('track-btn-text').textContent = 'Lock Scribble';
+            document.getElementById('btn-track').classList.replace('bg-red-600', 'bg-blue-600');
+            setStatus('Unlocked', 'bg-amber-400');
+            showToast('Lens changed. Tracking reset.');
+        }
+
+        async function switchToLens(index) {
+            if (!rearLenses.length) {
+                showToast('Only one rear lens');
+                return;
+            }
+            const lens = rearLenses[index];
+            if (!lens || !lens.deviceId) {
+                showToast('Lens unavailable');
+                return;
+            }
+            try {
+                const stream = await openLensStream(lens.deviceId);
+                stopStream(currentStream);
+                activeLensIndex = index;
+                updateLensButton();
+                unlockTrackingForCameraChange();
+                attachStream(stream);
+                showToast('Lens ' + lens.uiLabel);
+            } catch (err) {
+                console.error('Lens switch error:', err);
+                showToast('Could not switch lens');
+            }
+        }
+
+        async function cycleLens() {
+            if (rearLenses.length <= 1) {
+                showToast(rearLenses.length === 1 ? 'Only one rear lens (' + rearLenses[0].uiLabel + ')' : 'Only one rear lens');
+                return;
+            }
+            const next = (activeLensIndex + 1) % rearLenses.length;
+            await switchToLens(next);
+        }
+
         async function initCamera() {
             try {
-                const stream = await navigator.mediaDevices.getUserMedia({
-                    video: {
-                        facingMode: { ideal: 'environment' },
-                        width: { ideal: 1280 },
-                        height: { ideal: 720 }
-                    },
-                    audio: false
-                });
-                video.srcObject = stream;
-                video.onloadedmetadata = () => {
-                    video.play();
-                    resizeCanvas();
-                    requestAnimationFrame(renderLoop);
-                };
+                const stream = await openLensStream(null);
+                attachStream(stream);
+                await refreshRearLenses();
+                const widest = rearLenses[0];
+                const currentId = stream.getVideoTracks()[0] && stream.getVideoTracks()[0].getSettings
+                    ? stream.getVideoTracks()[0].getSettings().deviceId
+                    : null;
+                if (widest && widest.deviceId && currentId && widest.deviceId !== currentId) {
+                    await switchToLens(0);
+                } else {
+                    activeLensIndex = 0;
+                    updateLensButton();
+                }
             } catch (err) {
                 console.error('Camera error:', err);
                 showToast('Camera error: ' + (err.message || 'Permission denied'));
                 setStatus('No Camera', 'bg-red-500');
             }
+        }
+
+        function updateVideoRect() {
+            const container = document.getElementById('video-container');
+            const cw = container ? container.clientWidth : window.innerWidth;
+            const ch = container ? container.clientHeight : window.innerHeight;
+            const vw = video.videoWidth || 0;
+            const vh = video.videoHeight || 0;
+            if (!vw || !vh || !cw || !ch) {
+                videoRect = { x: 0, y: 0, width: cw || canvas.width, height: ch || canvas.height };
+                return;
+            }
+            const videoAspect = vw / vh;
+            const containerAspect = cw / ch;
+            let width, height, x, y;
+            if (videoAspect > containerAspect) {
+                width = cw;
+                height = cw / videoAspect;
+                x = 0;
+                y = (ch - height) / 2;
+            } else {
+                height = ch;
+                width = ch * videoAspect;
+                x = (cw - width) / 2;
+                y = 0;
+            }
+            videoRect = { x, y, width, height };
+        }
+
+        function procToCanvas(px, py) {
+            const sx = videoRect.width / Math.max(1, procCanvas.width);
+            const sy = videoRect.height / Math.max(1, procCanvas.height);
+            return { x: videoRect.x + px * sx, y: videoRect.y + py * sy };
+        }
+
+        function ensureProcCanvas() {
+            if (!video.videoWidth || !video.videoHeight) return false;
+            const aspect = video.videoHeight / video.videoWidth;
+            const nextH = Math.round(PROC_WIDTH * aspect);
+            if (procCanvas.width !== PROC_WIDTH || procCanvas.height !== nextH) {
+                procCanvas.width = PROC_WIDTH;
+                procCanvas.height = nextH;
+            }
+            return true;
+        }
+
+        let procCapturedThisFrame = false;
+
+        function captureProcFrame() {
+            if (!ensureProcCanvas() || video.readyState < 2) return false;
+            procCtx.drawImage(video, 0, 0, procCanvas.width, procCanvas.height);
+            procFrameStamp++;
+            procCapturedThisFrame = true;
+            return true;
         }
 
         function resizeCanvas() {
@@ -360,8 +607,12 @@
                 tmp.getContext('2d').putImageData(prevMask, 0, 0);
                 lockMaskCtx.drawImage(tmp, 0, 0, canvas.width, canvas.height);
             }
+            updateVideoRect();
         }
         window.addEventListener('resize', resizeCanvas);
+        window.addEventListener('orientationchange', () => {
+            setTimeout(resizeCanvas, 50);
+        });
         resizeCanvas();
 
         // --- UI Helpers ---
@@ -448,6 +699,17 @@
 
         function clamp(value, min, max) {
             return Math.min(max, Math.max(min, value));
+        }
+
+        function togglePageEdges() {
+            pageEdgesMode = !pageEdgesMode;
+            setButtonActive(document.getElementById('btn-page-edges'), pageEdgesMode);
+            if (!pageEdgesMode) {
+                smoothedPageQuad = null;
+                lastPageContour = null;
+                pageQuadMisses = 0;
+            }
+            showToast(pageEdgesMode ? 'Page Edges on' : 'Page Edges off');
         }
 
         function toggleSketchMode() {
@@ -709,10 +971,10 @@
             }
 
             // Capture current frame as reference scribble target
-            const aspect = video.videoHeight / video.videoWidth;
-            procCanvas.width = PROC_WIDTH;
-            procCanvas.height = Math.round(PROC_WIDTH * aspect);
-            procCtx.drawImage(video, 0, 0, procCanvas.width, procCanvas.height);
+            if (!captureProcFrame()) {
+                showToast('Camera not ready yet.');
+                return;
+            }
 
             let src = null, gray = null, mask = null, kp = null, des = null;
             try {
@@ -767,7 +1029,7 @@
         function processTrackingFrame() {
             if (!isTracking || !refKeypoints || !refDescriptors) return;
 
-            procCtx.drawImage(video, 0, 0, procCanvas.width, procCanvas.height);
+            if (!captureProcFrame()) return;
             let frameSrc = null, frameGray = null, frameMask = null, frameKp = null, frameDes = null, knnMatches = null;
 
             try {
@@ -851,8 +1113,8 @@
                         // Check 2x2 determinant to reject wild flipping / extreme scaling
                         const det = rawH[0] * rawH[4] - rawH[1] * rawH[3];
                         if (det > 0.2 && det < 5.0) {
-                            const scaleX = canvas.width / procCanvas.width;
-                            const scaleY = canvas.height / procCanvas.height;
+                            const scaleX = videoRect.width / procCanvas.width;
+                            const scaleY = videoRect.height / procCanvas.height;
 
                             if (!smoothH) {
                                 smoothH = rawH;
@@ -888,11 +1150,16 @@
 
         // --- Main Render Loop ---
         function renderLoop() {
+            procCapturedThisFrame = false;
             // Clear overlay canvas (video shows behind it)
             ctx.clearRect(0, 0, canvas.width, canvas.height);
 
             if (isTracking) {
                 processTrackingFrame();
+            }
+
+            if (pageEdgesMode) {
+                updatePageEdges();
             }
 
             // Draw image overlay if loaded
@@ -904,16 +1171,7 @@
 
                 // Apply AR Homography transform if tracking is active and locked
                 if (isTracking && currentH && trackingConfidence > 0.2) {
-                    const { m, scaleX, scaleY } = currentH;
-                    // Extract 2D affine approximation from homography matrix (sufficient & fast for paper plane)
-                    // Note: For full perspective warp, WebGL is used; canvas transform uses affine matrix (a,b,c,d,e,f)
-                    const a = m[0];
-                    const b = m[3] * (scaleY / scaleX);
-                    const c = m[1] * (scaleX / scaleY);
-                    const d = m[4];
-                    const e = m[2] * scaleX;
-                    const f = m[5] * scaleY;
-                    ctx.transform(a, b, c, d, e, f);
+                    applyTrackingTransform();
                 }
 
                 // Draw centered with user scale, drag offset, and rotation
@@ -938,6 +1196,7 @@
             }
 
             drawLockHighlights();
+            if (pageEdgesMode) drawPageEdges();
 
             requestAnimationFrame(renderLoop);
         }
@@ -947,7 +1206,11 @@
             tmp.width = procCanvas.width;
             tmp.height = procCanvas.height;
             const tctx = tmp.getContext('2d');
-            tctx.drawImage(lockMaskCanvas, 0, 0, tmp.width, tmp.height);
+            tctx.drawImage(
+                lockMaskCanvas,
+                videoRect.x, videoRect.y, videoRect.width, videoRect.height,
+                0, 0, tmp.width, tmp.height
+            );
             const img = tctx.getImageData(0, 0, tmp.width, tmp.height);
             const mask = new cv.Mat(tmp.height, tmp.width, cv.CV_8UC1);
             for (let i = 0, p = 0; i < img.data.length; i += 4, p++) {
@@ -985,7 +1248,10 @@
             const d = m[4];
             const e = m[2] * scaleX;
             const f = m[5] * scaleY;
+            // Homography is in videoRect-local space; shift so canvas letterboxing stays aligned.
+            ctx.translate(videoRect.x, videoRect.y);
             ctx.transform(a, b, c, d, e, f);
+            ctx.translate(-videoRect.x, -videoRect.y);
         }
 
         function drawLockHighlights() {
@@ -1000,9 +1266,7 @@
             }
 
             if (isTracking && lastLockInliers.length) {
-                const sx = canvas.width / procCanvas.width;
-                const sy = canvas.height / procCanvas.height;
-                const screenPts = lastLockInliers.map(p => ({ x: p.x * sx, y: p.y * sy }));
+                const screenPts = lastLockInliers.map(p => procToCanvas(p.x, p.y));
 
                 if (screenPts.length >= 3) {
                     const hull = convexHull(screenPts);
@@ -1028,6 +1292,157 @@
                 }
             }
 
+            ctx.restore();
+        }
+
+        function orderQuad(points) {
+            const pts = points.slice();
+            let tl = pts[0], tr = pts[0], br = pts[0], bl = pts[0];
+            let minSum = Infinity, maxSum = -Infinity, minDiff = Infinity, maxDiff = -Infinity;
+            for (const p of pts) {
+                const sum = p.x + p.y;
+                const diff = p.y - p.x;
+                if (sum < minSum) { minSum = sum; tl = p; }
+                if (sum > maxSum) { maxSum = sum; br = p; }
+                if (diff < minDiff) { minDiff = diff; tr = p; }
+                if (diff > maxDiff) { maxDiff = diff; bl = p; }
+            }
+            return [tl, tr, br, bl];
+        }
+
+        function readContourPoints(contour) {
+            const pts = [];
+            const data = contour.data32S;
+            for (let i = 0; i < contour.rows; i++) {
+                pts.push({ x: data[i * 2], y: data[i * 2 + 1] });
+            }
+            return pts;
+        }
+
+        function updatePageEdges() {
+            const now = performance.now();
+            pageEdgeFrame++;
+            if (now - lastPageEdgeAt < 70) return;
+            lastPageEdgeAt = now;
+
+            if (!cvReady || video.readyState < 2) return;
+            if (!procCapturedThisFrame && !captureProcFrame()) return;
+
+            let src = null, gray = null, edges = null, kernel = null, closed = null;
+            let contours = null, hierarchy = null, approx = null, best = null;
+            try {
+                src = cv.imread(procCanvas);
+                gray = new cv.Mat();
+                edges = new cv.Mat();
+                cv.cvtColor(src, gray, cv.COLOR_RGBA2GRAY);
+                cv.GaussianBlur(gray, gray, new cv.Size(5, 5), 0);
+                cv.Canny(gray, edges, 50, 150);
+
+                kernel = cv.getStructuringElement(cv.MORPH_RECT, new cv.Size(3, 3));
+                closed = new cv.Mat();
+                cv.morphologyEx(edges, closed, cv.MORPH_CLOSE, kernel);
+                cv.dilate(closed, closed, kernel);
+
+                contours = new cv.MatVector();
+                hierarchy = new cv.Mat();
+                cv.findContours(closed, contours, hierarchy, cv.RETR_EXTERNAL, cv.CHAIN_APPROX_SIMPLE);
+
+                const frameArea = procCanvas.width * procCanvas.height;
+                let bestArea = 0;
+                for (let i = 0; i < contours.size(); i++) {
+                    const cnt = contours.get(i);
+                    const area = cv.contourArea(cnt);
+                    if (area > bestArea) {
+                        bestArea = area;
+                        if (best) best.delete();
+                        best = cnt;
+                    } else {
+                        cnt.delete();
+                    }
+                }
+
+                let foundQuad = false;
+                if (best && bestArea >= frameArea * 0.08) {
+                    lastPageContour = readContourPoints(best);
+                    const peri = cv.arcLength(best, true);
+                    approx = new cv.Mat();
+                    cv.approxPolyDP(best, approx, 0.02 * peri, true);
+                    if (approx.rows === 4 && cv.isContourConvex(approx)) {
+                        const ordered = orderQuad(readContourPoints(approx));
+                        if (!smoothedPageQuad) {
+                            smoothedPageQuad = ordered;
+                        } else {
+                            smoothedPageQuad = ordered.map((p, idx) => ({
+                                x: smoothedPageQuad[idx].x * 0.72 + p.x * 0.28,
+                                y: smoothedPageQuad[idx].y * 0.72 + p.y * 0.28
+                            }));
+                        }
+                        foundQuad = true;
+                        pageQuadMisses = 0;
+                    }
+                }
+
+                if (!foundQuad) {
+                    pageQuadMisses++;
+                    if (pageQuadMisses > 8) smoothedPageQuad = null;
+                }
+            } catch (err) {
+                pageQuadMisses++;
+            } finally {
+                if (src) src.delete();
+                if (gray) gray.delete();
+                if (edges) edges.delete();
+                if (kernel) kernel.delete();
+                if (closed) closed.delete();
+                if (contours) contours.delete();
+                if (hierarchy) hierarchy.delete();
+                if (approx) approx.delete();
+                if (best) best.delete();
+            }
+        }
+
+        function drawPageEdges() {
+            ctx.save();
+            if (smoothedPageQuad && smoothedPageQuad.length === 4) {
+                const pts = smoothedPageQuad.map((p) => procToCanvas(p.x, p.y));
+                ctx.beginPath();
+                ctx.moveTo(pts[0].x, pts[0].y);
+                for (let i = 1; i < pts.length; i++) ctx.lineTo(pts[i].x, pts[i].y);
+                ctx.closePath();
+                ctx.strokeStyle = 'rgba(56, 189, 248, 0.95)';
+                ctx.lineWidth = 3;
+                ctx.shadowColor = 'rgba(56, 189, 248, 0.9)';
+                ctx.shadowBlur = 12;
+                ctx.stroke();
+                ctx.shadowBlur = 0;
+
+                const tick = 16;
+                for (let i = 0; i < 4; i++) {
+                    const prev = pts[(i + 3) % 4];
+                    const cur = pts[i];
+                    const next = pts[(i + 1) % 4];
+                    const d1 = Math.hypot(prev.x - cur.x, prev.y - cur.y) || 1;
+                    const d2 = Math.hypot(next.x - cur.x, next.y - cur.y) || 1;
+                    ctx.beginPath();
+                    ctx.moveTo(cur.x + (prev.x - cur.x) / d1 * tick, cur.y + (prev.y - cur.y) / d1 * tick);
+                    ctx.lineTo(cur.x, cur.y);
+                    ctx.lineTo(cur.x + (next.x - cur.x) / d2 * tick, cur.y + (next.y - cur.y) / d2 * tick);
+                    ctx.strokeStyle = 'rgba(186, 230, 253, 0.95)';
+                    ctx.lineWidth = 3;
+                    ctx.stroke();
+                }
+            } else if (lastPageContour && lastPageContour.length > 1 && pageQuadMisses <= 8) {
+                ctx.beginPath();
+                const first = procToCanvas(lastPageContour[0].x, lastPageContour[0].y);
+                ctx.moveTo(first.x, first.y);
+                for (let i = 1; i < lastPageContour.length; i++) {
+                    const p = procToCanvas(lastPageContour[i].x, lastPageContour[i].y);
+                    ctx.lineTo(p.x, p.y);
+                }
+                ctx.strokeStyle = 'rgba(56, 189, 248, 0.35)';
+                ctx.lineWidth = 2;
+                ctx.stroke();
+            }
             ctx.restore();
         }
     </script>
