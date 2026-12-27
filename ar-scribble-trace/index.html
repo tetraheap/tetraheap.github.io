@@ -12,6 +12,12 @@
     <!-- OpenCV.js for real-time feature tracking (ORB + Homography) -->
     <script async src="https://docs.opencv.org/4.8.0/opencv.js" onload="onOpenCvScriptLoad()" onerror="onOpenCvError()"></script>
     <style>
+        html, body {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+        }
         body {
             font-family: 'Inter', sans-serif;
             background-color: #09090b;
@@ -22,21 +28,28 @@
             -webkit-user-select: none;
         }
         #video-container {
-            position: relative;
-            width: 100vw;
+            position: fixed;
+            inset: 0;
+            width: 100%;
             height: 100dvh;
+            min-height: 100%;
             overflow: hidden;
             background: #000;
         }
         video, canvas {
             position: absolute;
+            inset: 0;
             top: 0;
             left: 0;
             width: 100%;
             height: 100%;
         }
-        video {
-            object-fit: contain;
+        #video-container video {
+            width: 100% !important;
+            height: 100% !important;
+            max-width: none !important;
+            object-fit: cover;
+            object-position: center;
             background: #000;
         }
         canvas {
@@ -564,29 +577,21 @@
         }
 
         function updateVideoRect() {
-            const container = document.getElementById('video-container');
-            const cw = container ? container.clientWidth : window.innerWidth;
-            const ch = container ? container.clientHeight : window.innerHeight;
+            const cw = canvas.width || window.innerWidth;
+            const ch = canvas.height || window.innerHeight;
             const vw = video.videoWidth || 0;
             const vh = video.videoHeight || 0;
             if (!vw || !vh || !cw || !ch) {
-                videoRect = { x: 0, y: 0, width: cw || canvas.width, height: ch || canvas.height };
+                videoRect = { x: 0, y: 0, width: cw, height: ch };
                 return;
             }
-            const videoAspect = vw / vh;
-            const containerAspect = cw / ch;
-            let width, height, x, y;
-            if (videoAspect > containerAspect) {
-                width = cw;
-                height = cw / videoAspect;
-                x = 0;
-                y = (ch - height) / 2;
-            } else {
-                height = ch;
-                width = ch * videoAspect;
-                x = (cw - width) / 2;
-                y = 0;
-            }
+            // object-fit: cover — video is scaled up and may extend past the canvas.
+            // Negative x/y are valid and must not be clamped.
+            const scale = Math.max(cw / vw, ch / vh);
+            const width = vw * scale;
+            const height = vh * scale;
+            const x = (cw - width) / 2;
+            const y = (ch - height) / 2;
             videoRect = { x, y, width, height };
         }
 
@@ -621,8 +626,9 @@
             const prevMask = lockMaskHasPaint ? lockMaskCtx.getImageData(0, 0, lockMaskCanvas.width || 1, lockMaskCanvas.height || 1) : null;
             const prevW = lockMaskCanvas.width;
             const prevH = lockMaskCanvas.height;
-            canvas.width = window.innerWidth;
-            canvas.height = window.innerHeight;
+            const container = document.getElementById('video-container');
+            canvas.width = container ? container.clientWidth : window.innerWidth;
+            canvas.height = container ? container.clientHeight : window.innerHeight;
             lockMaskCanvas.width = canvas.width;
             lockMaskCanvas.height = canvas.height;
             if (prevMask && prevW && prevH) {
@@ -1327,19 +1333,23 @@
         }
 
         function lockPaintToOrbMask() {
-            const tmp = document.createElement('canvas');
-            tmp.width = procCanvas.width;
-            tmp.height = procCanvas.height;
-            const tctx = tmp.getContext('2d');
-            tctx.drawImage(
-                lockMaskCanvas,
-                videoRect.x, videoRect.y, videoRect.width, videoRect.height,
-                0, 0, tmp.width, tmp.height
-            );
-            const img = tctx.getImageData(0, 0, tmp.width, tmp.height);
-            const mask = new cv.Mat(tmp.height, tmp.width, cv.CV_8UC1);
-            for (let i = 0, p = 0; i < img.data.length; i += 4, p++) {
-                mask.data[p] = img.data[i + 3] > 20 ? 255 : 0;
+            const tmpW = procCanvas.width;
+            const tmpH = procCanvas.height;
+            const mask = new cv.Mat(tmpH, tmpW, cv.CV_8UC1);
+            const sx = videoRect.width / Math.max(1, tmpW);
+            const sy = videoRect.height / Math.max(1, tmpH);
+            const img = lockMaskCtx.getImageData(0, 0, lockMaskCanvas.width, lockMaskCanvas.height);
+            for (let y = 0; y < tmpH; y++) {
+                for (let x = 0; x < tmpW; x++) {
+                    // Sample canvas space from cover-mapped videoRect, including negative offsets.
+                    const cx = Math.floor(videoRect.x + (x + 0.5) * sx);
+                    const cy = Math.floor(videoRect.y + (y + 0.5) * sy);
+                    let on = 0;
+                    if (cx >= 0 && cy >= 0 && cx < lockMaskCanvas.width && cy < lockMaskCanvas.height) {
+                        on = img.data[(cy * lockMaskCanvas.width + cx) * 4 + 3] > 20 ? 255 : 0;
+                    }
+                    mask.data[y * tmpW + x] = on;
+                }
             }
             return mask;
         }
